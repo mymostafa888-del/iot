@@ -1,0 +1,546 @@
+// Tabletop railway model: مشروع نموذج لعبور قطار على طاولة باستخدام ESP32.
+// يعمل مع Arduino-ESP32 Core 2.x و3.x.
+// المكتبات الإضافية المطلوبة: PubSubClient 2.8 و hd44780.
+// سرعة Serial Monitor هي 115200 baud.
+
+#include <Arduino.h>                   // الوظائف الأساسية للأردوينو مثل pinMode وdigitalWrite وmillis.
+#include <esp_arduino_version.h>       // معرفة إصدار Arduino ESP32 لاختيار طريقة تشغيل PWM المناسبة.
+#include <Wire.h>                      // الاتصال باستخدام بروتوكول I2C.
+#include <WiFi.h>                      // توصيل ESP32 بشبكة Wi-Fi.
+#include <WiFiClientSecure.h>          // إنشاء اتصال إنترنت آمن باستخدام TLS.
+#include <PubSubClient.h>              // إرسال واستقبال رسائل MQTT.
+#include <esp_system.h>                // وظائف النظام مثل توليد أرقام عشوائية.
+#include <time.h>                      // التعامل مع الوقت والحصول على توقيت من خادم NTP.
+#include <cstring>                     // دوال التعامل مع النصوص والذاكرة مثل strcmp وmemcpy.
+#include <freertos/FreeRTOS.h>         // نظام المهام FreeRTOS الموجود داخل ESP32.
+#include <freertos/queue.h>            // إنشاء وإدارة الطوابير لتبادل البيانات بين المهام.
+#include <freertos/task.h>             // إنشاء وإدارة المهام Tasks.
+#include <hd44780.h>                   // المكتبة الأساسية لشاشة LCD.
+#include <hd44780ioClass/hd44780_I2Cexp.h> // تشغيل شاشة LCD المتصلة باستخدام I2C.
+
+// بيانات الاتصال بشبكة Wi-Fi وMQTT.
+// ضع بياناتك الفعلية محليًا، ولا تشارك كلمات المرور في نسخة المشروع.
+constexpr char WIFI_SSID[] = "YOUR_WIFI_NAME";          // اسم شبكة Wi-Fi.
+constexpr char WIFI_PASSWORD[] = "YOUR_WIFI_PASSWORD";  // كلمة مرور شبكة Wi-Fi.
+constexpr char MQTT_PASSWORD[] = "YOUR_MQTT_PASSWORD";  // كلمة مرور حساب MQTT.
+
+constexpr char MQTT_HOST[] = "mc36a120.aka.eu-central-1.emqxsl.com"; // عنوان خادم MQTT.
+constexpr char MQTT_USER[] = "crossing-device";                      // اسم مستخدم MQTT.
+#define CROSSING_ROOT "crossing/demo01" // الجذر المستخدم لتحديد Topics الخاصة بالمشروع.
+
+// شهادة الجهة المصدرة للشهادة المستخدمة للتحقق من اتصال TLS.
+// احتفظ بشهادة CA الأصلية في ملف المشروع؛ لم أكرر نصها الطويل هنا.
+constexpr char MQTT_CA[] = R"PEM(
+[ضع شهادة CA الأصلية هنا كما هي]
+)PEM";
+
+// تعريف أطراف الحساسات والأزرار.
+constexpr int IR_ENTER = 15; // Pin حساس IR الذي يكتشف دخول القطار.
+constexpr int IR_EXIT = 2;   // Pin حساس IR الذي يكتشف خروج القطار.
+constexpr int HALL = 25;     // Pin حساس Hall المغناطيسي.
+constexpr int BUTTON = 27;  // Pin الزر اليدوي للتحكم في البوابات.
+
+constexpr int TRIG[] = {5, 19, 13}; // أطراف Trigger لحساسات Ultrasonic الثلاثة.
+constexpr int ECHO[] = {4, 18, 12}; // أطراف Echo لحساسات Ultrasonic الثلاثة.
+
+constexpr int SERVO_1 = 23; // Pin السيرفو الأول الخاص بالبوابة الأولى.
+constexpr int SERVO_2 = 26; // Pin السيرفو الثاني الخاص بالبوابة الثانية.
+constexpr int BUZZER = 32;  // Pin الجرس Buzzer.
+
+constexpr uint8_t BUZZER_CHANNEL = 2; // قناة PWM المخصصة للتحكم في الجرس.
+constexpr uint8_t PWM_PINS[] = {SERVO_1, SERVO_2, BUZZER}; // ترتيب أطراف الأجهزة التي تستخدم PWM.
+
+constexpr int SDA_PIN = 21; // طرف SDA لاتصال I2C.
+constexpr int SCL_PIN = 22; // طرف SCL لاتصال I2C.
+
+// المسافات المستخدمة في اكتشاف القطار والسيارة.
+constexpr float APPROACH_CM = 12; // المسافة التي عندها يعتبر حساس الاقتراب أن جسمًا اقترب.
+constexpr float CAR_CM = 12;      // المسافة التي عندها يعتبر حساس المسار أن سيارة موجودة.
+constexpr float HYSTERESIS_CM = 2; // هامش إضافي لمنع التبديل المتكرر عند حدود المسافة.
+
+// أزمنة تأكيد واكتشاف الحركة بالمللي ثانية.
+constexpr uint32_t CONFIRM_WINDOW_MS = 15000; // أقصى فترة انتظار لتأكيد وجود القطار.
+constexpr uint32_t CAR_CLEAR_MS = 600;        // المدة التي بعدها يعتبر اكتشاف السيارة قد انتهى.
+constexpr uint32_t PING_SLOT_MS = 50;         // الفاصل الزمني بين قراءات حساسات Ultrasonic.
+constexpr uint32_t EXIT_CLEAR_MS = 800;       // مدة التأكد من خلو المسار قبل إعادة النظام إلى Idle.
+constexpr uint32_t ENTRY_TIMEOUT_MS = 20000;  // أقصى وقت انتظار لاكتشاف دخول القطار.
+constexpr uint32_t EXIT_TIMEOUT_MS = 30000;   // أقصى وقت انتظار لاكتشاف خروج القطار.
+constexpr uint32_t DIGITAL_FILTER_MS = 15;    // مدة تثبيت قراءة الحساسات الرقمية قبل اعتمادها.
+constexpr uint32_t BUTTON_FILTER_MS = 40;     // مدة فلترة الزر لمنع تأثير الاهتزاز.
+
+// إعدادات تشخيص إشارات Echo لحساسات Ultrasonic.
+constexpr uint32_t ECHO_RISE_US = 3000;    // أقصى وقت لانتظار بداية إشارة Echo بالميكروثانية.
+constexpr uint32_t ECHO_MEASURE_US = 12000; // المدة التي يتم خلالها قياس نبضة Echo القصيرة.
+constexpr uint32_t ECHO_MAX_US = 45000;    // الحد الأقصى لانتظار انتهاء نبضة Echo الطويلة.
+constexpr bool NO_RISE_IS_FAULT = true;    // اعتبار عدم ظهور إشارة Echo عطلًا إذا كانت القيمة true.
+
+// عدد القراءات المطلوبة لتأكيد العطل أو التعافي.
+constexpr uint8_t FAIL_CONFIRM = 5;      // عدد مرات الفشل المطلوبة لتأكيد الاشتباه في عطل.
+constexpr uint8_t RECOVER_CONFIRM = 5;   // عدد القراءات السليمة المطلوبة لإلغاء حالة العطل.
+constexpr uint8_t BAD_WINDOW_LIMIT = 7;  // عدد القراءات السيئة المسموح بها داخل نافذة الفحص.
+constexpr uint8_t JUMP_LIMIT = 6;        // عدد قفزات المسافة غير الطبيعية قبل اعتبار القراءة غير مستقرة.
+constexpr float JUMP_CM = 100.0f;        // مقدار التغير الكبير في المسافة الذي يعتبر قفزة غير طبيعية.
+
+// إعدادات صوت الجرس.
+constexpr uint32_t WARNING_ON_MS = 200;  // مدة تشغيل الجرس في وضع التحذير.
+constexpr uint32_t WARNING_OFF_MS = 800; // مدة إيقاف الجرس في وضع التحذير.
+constexpr uint32_t CLOSED_ON_MS = 250;   // مدة تشغيل الجرس عندما تكون البوابات مغلقة.
+constexpr uint32_t CLOSED_OFF_MS = 150;  // مدة إيقاف الجرس عندما تكون البوابات مغلقة.
+
+// إعدادات بداية التشغيل واكتشاف الحساس العالق.
+constexpr uint32_t BOOT_SETTLE_MS = 400;  // فترة انتظار بعد تشغيل النظام قبل السماح بفتح البوابات.
+constexpr uint32_t STUCK_ACTIVE_MS = 60000; // مدة بقاء الحساس نشطًا قبل الاشتباه في أنه عالق.
+
+// قيم نبضة السيرفو بالميكروثانية لتحديد وضع البوابة.
+constexpr int OPEN_1_US = 1500;   // قيمة نبضة فتح السيرفو الأول.
+constexpr int CLOSED_1_US = 600;  // قيمة نبضة غلق السيرفو الأول.
+constexpr int OPEN_2_US = 1500;   // قيمة نبضة فتح السيرفو الثاني.
+constexpr int CLOSED_2_US = 2400; // قيمة نبضة غلق السيرفو الثاني.
+
+// الحالات الأساسية التي يمكن أن يمر بها نظام عبور القطار.
+enum class Phase {
+  Idle,      // النظام في وضع الانتظار والطريق مفتوح.
+  Waiting,   // تم اكتشاف جسم يقترب والنظام ينتظر تأكيد القطار.
+  Confirmed, // تم تأكيد وجود القطار.
+  Crossing   // القطار يعبر منطقة التقاطع.
+};
+
+// الحالات التي تصف صحة الحساس.
+enum class Health : uint8_t {
+  Normal,  // الحساس يعمل بصورة طبيعية.
+  Warning, // توجد قراءات غير طبيعية تستدعي التحذير.
+  Suspect  // يوجد اشتباه في وجود عطل بالحساس.
+};
+
+// أنواع نتائج قراءة حساس Ultrasonic.
+enum class EchoResult : uint8_t {
+  Valid,     // قراءة مسافة صحيحة.
+  Clear,     // لا يوجد جسم داخل نطاق القياس.
+  NoSignal,  // لم تصل إشارة Echo.
+  StuckHigh, // إشارة Echo عالقة على HIGH.
+  Range,     // المسافة خارج النطاق المقبول.
+  Unstable   // القراءات غير مستقرة.
+};
+
+// أوضاع تشغيل الجرس.
+enum class BuzzerMode : uint8_t {
+  Off,     // الجرس متوقف.
+  Warning, // صوت تحذير متقطع.
+  Closed,  // صوت مرتبط بإغلاق البوابات.
+  Test     // وضع اختبار الجرس.
+};
+
+// الأوامر التي يمكن استقبالها للتحكم في البوابات والجرس.
+enum class Action {
+  CloseA,      // إغلاق البوابة A يدويًا.
+  OpenA,       // طلب فتح البوابة A.
+  AutoA,       // إعادة البوابة A للتحكم التلقائي.
+  CloseB,      // إغلاق البوابة B يدويًا.
+  OpenB,       // طلب فتح البوابة B.
+  AutoB,       // إعادة البوابة B للتحكم التلقائي.
+  TestBuzzer   // اختبار الجرس.
+};
+
+// تخزين الأمر المستلم مع توقيت إرساله.
+struct Command {
+  Action action;   // نوع الأمر المطلوب تنفيذه.
+  uint32_t stamp;  // وقت إنشاء الأمر.
+};
+
+// تخزين القراءات الخام والمستقرة للحساس الرقمي.
+struct InputFilter {
+  bool raw = false;       // آخر قراءة مباشرة من الحساس.
+  bool stable = false;    // القراءة بعد تطبيق الفلترة.
+  bool rose = false;      // تصبح true عند انتقال القراءة المستقرة من LOW إلى HIGH منطقيًا.
+  uint32_t changedAt = 0; // وقت آخر تغير في القراءة الخام.
+
+  void sample(bool value, uint32_t now, uint32_t filterMs) {
+    rose = false; // تصفير علامة الانتقال في بداية كل قراءة.
+
+    if (value != raw) { // التحقق مما إذا كانت القراءة الخام قد تغيرت.
+      raw = value;      // حفظ القراءة الجديدة.
+      changedAt = now;  // تسجيل وقت حدوث التغيير.
+    }
+
+    if (raw != stable && now - changedAt >= filterMs) { // التأكد من استمرار التغيير مدة الفلترة.
+      stable = raw; // اعتماد القراءة الجديدة كقراءة مستقرة.
+      rose = stable; // تسجيل حدوث انتقال إلى الحالة النشطة.
+    }
+  }
+};
+
+// تخزين بيانات كل حساس Ultrasonic.
+struct Sonar {
+  float cm = -1;              // آخر مسافة مقاسة بالسنتيمتر، و-1 تعني عدم وجود قراءة صالحة.
+  bool near = false;          // هل يوجد جسم قريب من الحساس؟
+  uint8_t hits = 0;            // عدد القراءات المتتالية التي تؤكد وجود جسم قريب.
+  uint8_t clears = 0;          // عدد القراءات المتتالية التي تؤكد خلو المنطقة.
+  uint8_t misses = 0;          // عدد مرات فشل قراءة الحساس.
+  uint8_t good = 0;            // عدد القراءات السليمة المتتالية.
+  uint16_t badHistory = 0;     // سجل القراءات السيئة السابقة.
+  uint16_t jumpHistory = 0;    // سجل القفزات غير الطبيعية في المسافة.
+  float prevCm = -1;           // المسافة السابقة لمقارنتها بالقراءة الحالية.
+  bool hasPrev = false;        // هل توجد قراءة سابقة صالحة للمقارنة؟
+  Health health = Health::Normal; // الحالة الصحية الحالية للحساس.
+  EchoResult reason = EchoResult::Valid; // سبب آخر نتيجة تشخيصية للحساس.
+};
+
+// تجميع حالة النظام في Snapshot لإرسالها إلى مهمة MQTT.
+struct CrossingSnapshot {
+  Phase phase;              // المرحلة الحالية للنظام.
+  bool gate1Open, gate2Open; // حالة البوابتين: مفتوحة أم مغلقة.
+  bool hall, entry, exitActive; // حالات حساس Hall وحساسي الدخول والخروج.
+  bool near[3];              // حالة الاقتراب للحساسات الثلاثة.
+  bool entryWithoutHall;     // هل تم اكتشاف دخول دون تأكيد حساس Hall؟
+  bool waitingForExit;       // هل النظام ينتظر اكتشاف خروج القطار؟
+  bool buzzer;               // هل الجرس مطلوب تشغيله؟
+  bool manualCloseA, manualCloseB; // هل يوجد طلب إغلاق يدوي لكل بوابة؟
+  uint32_t stamp, commandStamp; // وقت أخذ الحالة ووقت آخر أمر.
+  const char *commandResult; // نتيجة تنفيذ آخر أمر.
+  int distanceMm[3];         // المسافات المقاسة بالملليمتر.
+  uint8_t health[6];         // حالات صحة الحساسات الستة.
+  uint8_t echoReason[3];     // أسباب نتائج حساسات Ultrasonic.
+  bool entryTimeout, exitTimeout; // هل حدث انتهاء مهلة الدخول أو الخروج؟
+};
+
+// المتغيرات العامة التي تحتفظ بحالة النظام.
+Phase phase = Phase::Idle; // الحالة الحالية للنظام وتبدأ بوضع Idle.
+
+InputFilter hallInput, entryInput, exitInput, buttonInput; // فلاتر حساسات Hall وIR والزر.
+Sonar sonar[3]; // مصفوفة تحتوي بيانات حساسات Ultrasonic الثلاثة.
+
+Health digitalHealth[3] = {
+  Health::Normal, Health::Normal, Health::Normal
+}; // حالات صحة الحساسات الرقمية: Hall ثم Entry ثم Exit.
+
+bool sonarNear[3] = {}; // تخزين ما إذا كان كل حساس Ultrasonic اكتشف جسمًا قريبًا.
+bool manualClose[2] = {}; // تخزين طلب الإغلاق اليدوي للبوابتين.
+bool carRecentlySeen[2] = {}; // تخزين ما إذا تم اكتشاف سيارة مؤخرًا في كل مسار.
+
+bool approachArmed = true; // السماح بتسجيل حدث اقتراب جديد.
+bool exitSeen = false; // هل تم اكتشاف خروج القطار؟
+bool entryWithoutHall = false; // هل دخل القطار دون اكتشاف Hall؟
+bool waitingForExit = false; // هل النظام ينتظر خروج القطار؟
+
+bool entryTimeout = false; // تسجيل انتهاء مهلة اكتشاف الدخول.
+bool exitTimeout = false; // تسجيل انتهاء مهلة اكتشاف الخروج.
+bool clearTiming = false; // هل بدأ حساب مدة التأكد من خلو التقاطع؟
+
+bool testingBuzzer = false; // هل يجري اختبار الجرس حاليًا؟
+bool bootReady = false; // هل انتهت فترة تهيئة النظام بعد التشغيل؟
+
+uint32_t bootAt = 0; // وقت بداية تشغيل النظام.
+uint32_t phaseAt = 0; // وقت بداية المرحلة الحالية.
+uint32_t clearAt = 0; // وقت بداية التأكد من خلو التقاطع.
+uint32_t lastCarAt[2] = {}; // آخر وقت تم فيه اكتشاف سيارة في كل مسار.
+
+uint32_t buzzerStartedAt = 0; // وقت بداية اختبار الجرس.
+uint32_t commandStamp = 0; // وقت آخر أمر تم استلامه.
+
+const char *commandResult = "none"; // النتيجة الافتراضية للأوامر: لا يوجد أمر.
+
+hd44780_I2Cexp lcd; // إنشاء كائن للتحكم في شاشة LCD عبر I2C.
+bool lcdReady = false; // تحديد ما إذا كانت شاشة LCD جاهزة للعمل.
+
+QueueHandle_t telemetryQueue = nullptr; // طابور إرسال بيانات حالة النظام إلى مهمة MQTT.
+QueueHandle_t commandQueue = nullptr; // طابور استقبال أوامر MQTT لتنفيذها في loop.
+
+constexpr char STATE_TOPIC[] = CROSSING_ROOT "/state"; // Topic الذي تُنشر عليه حالة النظام.
+constexpr char COMMAND_TOPIC[] = CROSSING_ROOT "/command"; // Topic الذي يستقبل أوامر التحكم.
+constexpr uint32_t COMMAND_MAX_AGE_MS = 3000; // أقصى عمر مسموح للأمر قبل اعتباره منتهي الصلاحية.
+
+// تحويل القيمة المنطقية إلى نص مناسب لتنسيق JSON.
+const char *jsonBool(bool value) {
+  // ترجع "true" إذا كانت القيمة صحيحة، و"false" إذا كانت غير صحيحة.
+}
+
+// مهمة الاتصال بخادم MQTT وإرسال حالة النظام واستقبال الأوامر.
+void mqttTask(void *) {
+  // تهيئة Wi-Fi والاتصال بالشبكة.
+  // ضبط الوقت من خادم NTP للتحقق من صلاحية الاتصال الآمن.
+  // إعداد اتصال TLS باستخدام شهادة CA.
+  // إنشاء كائن MQTT وضبط عنوان الخادم والمنفذ.
+  // استقبال أوامر التحكم والتحقق من صحتها وتوقيتها ورقم الجلسة.
+  // وضع الأوامر الصحيحة في commandQueue.
+  // قراءة بيانات النظام من telemetryQueue وتحويلها إلى JSON.
+  // نشر بيانات الحالة على STATE_TOPIC بصورة دورية.
+  // إعادة محاولة الاتصال عند انقطاع Wi-Fi أو MQTT.
+}
+
+// تحويل نتيجة تشخيص Echo إلى نص مفهوم.
+const char *echoReasonText(EchoResult r) {
+  // ترجع وصفًا نصيًا لسبب نتيجة الحساس مثل No signal أو Stuck HIGH أو OK.
+}
+
+// معالجة قراءة حساس Ultrasonic وتحديث المسافة وحالة القرب وصحة الحساس.
+bool processSonar(uint8_t i, EchoResult r, float cm, uint32_t now) {
+  // فحص القفزات غير الطبيعية في المسافة.
+  // تحديث سجل القراءات السيئة والجيدة.
+  // تحديد حالة الحساس: Normal أو Warning أو Suspect.
+  // تأكيد وجود جسم قريب أو خلو المنطقة من خلال عدة قراءات.
+  // تحديث حالة السيارة في المسارات.
+  // إرجاع true عند اكتشاف حدث اقتراب جديد من الحساس الأول.
+}
+
+// قراءة حساسات Ultrasonic بالتتابع وتحليل إشارات Trigger وEcho.
+bool readSonarEvent(uint32_t now) {
+  // اختيار الحساس التالي وفق الفاصل الزمني المحدد.
+  // إرسال نبضة Trigger.
+  // قياس زمن وصول إشارة Echo.
+  // التمييز بين عدم وجود إشارة والإشارة العالقة والقراءة الطبيعية.
+  // تحويل زمن النبضة إلى مسافة بالسنتيمتر.
+  // إرسال النتيجة إلى processSonar.
+}
+
+// إعادة دورة عبور القطار إلى حالة البداية.
+void resetCycle(uint32_t now) {
+  // إعادة المرحلة إلى Idle.
+  // تصفير علامات الدخول والخروج والمهل الزمنية.
+  // إعادة ضبط بيانات اكتشاف السيارات.
+  // الاحتفاظ بسجل فلترة الحساسات والتحذيرات وطلبات الإغلاق اليدوي.
+  // تحديد ما إذا كان يمكن تسليح حساس الاقتراب من جديد.
+  // إيقاف اختبار الجرس.
+}
+
+// تحديث مراحل عبور القطار اعتمادًا على الحساسات والأزمنة.
+void updateCrossing(uint32_t now, bool approach) {
+  // تحديث اكتشاف السيارات وصحة الحساسات الرقمية.
+  // الانتقال من Idle إلى Waiting عند اكتشاف الاقتراب.
+  // الانتقال إلى Confirmed عند تأكيد القطار بواسطة Hall.
+  // التعامل مع دخول القطار دون إشارة Hall.
+  // الانتقال إلى Crossing عند اكتشاف الدخول.
+  // متابعة اكتشاف الخروج والتعامل مع انتهاء المهلة.
+  // إعادة النظام إلى Idle بعد التأكد من خلو التقاطع.
+}
+
+// تحديد ما إذا كانت بوابة معينة يجب أن تكون مفتوحة.
+bool gateOpen(int lane) {
+  // منع الفتح قبل اكتمال التهيئة أو عند وجود إغلاق يدوي.
+  // فتح البوابة في وضع Idle.
+  // في وضع Waiting، السماح بالفتح وفق حالة المسار والحساسات.
+}
+
+// التحقق من أمان فتح البوابات أو اختبار الجرس.
+bool canOpen() {
+  // التأكد من انتهاء التهيئة وأن النظام في Idle.
+  // التأكد من عدم وجود إشارات نشطة من Hall أو IR.
+  // التأكد من عدم وجود جسم قريب من حساس الاقتراب.
+}
+
+// التعامل مع الزر اليدوي وتبديل وضع الإغلاق.
+void updateButton() {
+  // تنفيذ الأمر عند اكتشاف ضغطة جديدة بعد الفلترة.
+  // تفعيل الإغلاق اليدوي للبوابتين أو إلغاءه إذا كان الفتح آمنًا.
+}
+
+// قراءة أمر من commandQueue وتنفيذه.
+void applyCommand(uint32_t now) {
+  // قراءة الأمر من الطابور.
+  // التحقق من أن الأمر لم تنتهِ صلاحيته.
+  // تنفيذ أوامر فتح وغلق البوابات أو تشغيل اختبار الجرس.
+  // تسجيل نتيجة الأمر: applied أو expired أو blocked.
+}
+
+// تحديد وضع الجرس بناءً على مرحلة عبور القطار.
+BuzzerMode buzzerMode() {
+  // اختيار وضع Closed أثناء تأكيد القطار أو عبوره.
+  // اختيار Warning أثناء انتظار التأكيد.
+  // اختيار Test أثناء اختبار الجرس.
+  // إرجاع Off إذا لم تكن هناك حاجة للصوت.
+}
+
+// تحديد ما إذا كان الجرس مطلوبًا تشغيله.
+bool alarmRequested() {
+  // ترجع true إذا كان وضع الجرس ليس Off.
+}
+
+// تحديد ما إذا كان الجرس يعمل في اللحظة الحالية وفق نمط التشغيل المتقطع.
+bool buzzerTone(BuzzerMode mode, uint32_t elapsed) {
+  // حساب فترة التشغيل والإيقاف حسب وضع الجرس.
+  // إرجاع true أثناء فترة الصوت وfalse أثناء فترة الصمت.
+}
+
+// تهيئة قناة PWM بطريقة تتوافق مع إصدار Arduino ESP32.
+bool attachPwm(uint8_t channel, uint32_t frequency, uint8_t bits) {
+  // استخدام ledcAttach في الإصدار 3 أو ledcSetup وledcAttachPin في الإصدار 2.
+  // إرجاع نتيجة نجاح تهيئة PWM.
+}
+
+// كتابة قيمة Duty Cycle إلى قناة PWM.
+void writePwm(uint8_t channel, uint32_t duty) {
+  // استخدام طريقة ledcWrite المناسبة لإصدار Arduino ESP32.
+}
+
+// تحويل زمن نبضة السيرفو إلى قيمة Duty Cycle.
+void writeServo(uint8_t lane, int pulseUs) {
+  // تحويل زمن النبضة بالميكروثانية إلى قيمة PWM بدقة 16-bit.
+  // إرسال القيمة إلى قناة السيرفو المناسبة.
+}
+
+// تحديث مخارج النظام، ومنها السيرفو والجرس.
+void updateOutputs(uint32_t now) {
+  // مقارنة حالة البوابات الحالية بالحالة السابقة.
+  // إرسال أمر للسيرفو فقط عند حدوث تغيير في حالة البوابة.
+  // تحديد وضع الجرس وحساب توقيت الصوت والصمت.
+  // تحديث خرج PWM للجرس عند الحاجة.
+}
+
+// تحديث المعلومات الظاهرة على شاشة LCD وSerial Monitor.
+void showStatus(uint32_t now) {
+  // تحديث الشاشة كل 200ms.
+  // عرض حالة الطريق أو حالة عبور القطار.
+  // عرض المسافة أو حالة البوابتين.
+  // عرض تحذيرات الحساسات بالتناوب.
+  // تجنب إعادة طباعة نفس البيانات إذا لم تتغير.
+}
+
+
+
+// دالة التهيئة: يتم تنفيذها مرة واحدة عند تشغيل ESP32.
+void setup() {
+  Serial.begin(115200); // تشغيل Serial Monitor بسرعة 115200 لمتابعة رسائل النظام.
+
+  pinMode(IR_ENTER, INPUT_PULLUP); // ضبط حساس دخول القطار كمدخل مع مقاومة Pull-up داخلية.
+  pinMode(IR_EXIT, INPUT_PULLUP);  // ضبط حساس خروج القطار كمدخل مع مقاومة Pull-up داخلية.
+  pinMode(HALL, INPUT_PULLUP);     // ضبط حساس Hall كمدخل مع مقاومة Pull-up داخلية.
+  pinMode(BUTTON, INPUT_PULLUP);   // ضبط الزر كمدخل مع مقاومة Pull-up داخلية.
+
+  for (int i = 0; i < 3; ++i) { // تكرار الإعدادات على حساسات Ultrasonic الثلاثة.
+    pinMode(TRIG[i], OUTPUT); // ضبط طرف Trigger كخرج لإرسال النبضة.
+    digitalWrite(TRIG[i], LOW); // جعل Trigger في البداية LOW.
+    pinMode(ECHO[i], INPUT_PULLDOWN); // ضبط طرف Echo كمدخل مع مقاومة Pull-down.
+  }
+
+  // تهيئة قنوات PWM الخاصة بالسيرفو والجرس.
+  if (!attachPwm(0, 50, 16) || !attachPwm(1, 50, 16) ||
+      !attachPwm(BUZZER_CHANNEL, 2000, 8)) {
+
+    Serial.println("PWM setup failed"); // طباعة رسالة إذا فشلت تهيئة PWM.
+
+    while (true) delay(1000); // إيقاف البرنامج في حالة فشل إعداد PWM.
+  }
+
+  writePwm(BUZZER_CHANNEL, 0); // التأكد من أن الجرس متوقف عند بداية التشغيل.
+
+  bootAt = millis(); // تسجيل وقت بداية تشغيل النظام.
+  updateOutputs(bootAt); // تحديث المخارج وفق الحالة الابتدائية للنظام.
+
+  Wire.begin(SDA_PIN, SCL_PIN); // تشغيل اتصال I2C باستخدام أطراف SDA وSCL المحددة.
+
+  lcdReady = lcd.begin(16, 2) == 0; // تهيئة شاشة LCD بحجم 16 عمودًا وصفين.
+  if (lcdReady) lcd.backlight(); // تشغيل إضاءة الشاشة إذا تمت التهيئة بنجاح.
+
+  telemetryQueue = xQueueCreate(1, sizeof(CrossingSnapshot)); // إنشاء طابور يحتفظ بآخر حالة للنظام.
+  commandQueue = xQueueCreate(4, sizeof(Command)); // إنشاء طابور لاستقبال أربعة أوامر تحكم.
+
+  // التأكد من نجاح إنشاء الطوابير وتشغيل مهمة MQTT.
+  if (!telemetryQueue || !commandQueue ||
+      xTaskCreate(mqttTask, "crossing-mqtt", 8192, nullptr, 1, nullptr) != pdPASS) {
+
+    if (telemetryQueue) vQueueDelete(telemetryQueue); // حذف طابور البيانات إذا كان قد تم إنشاؤه.
+    if (commandQueue) vQueueDelete(commandQueue); // حذف طابور الأوامر إذا كان قد تم إنشاؤه.
+
+    telemetryQueue = commandQueue = nullptr; // تصفير مؤشرات الطوابير لمنع استخدامها بعد فشل الإنشاء.
+
+    Serial.println("MQTT task unavailable; local control continues."); // توضيح أن التحكم المحلي سيستمر دون MQTT.
+  }
+}
+
+
+// دالة التشغيل الرئيسية: تتكرر باستمرار طوال عمل ESP32.
+void loop() {
+  bool approach = readSonarEvent(millis()); // قراءة حساس الاقتراب ومعرفة هل تم اكتشاف جسم يقترب.
+
+  uint32_t now = millis(); // الحصول على الوقت الحالي بالمللي ثانية.
+
+  hallInput.sample(digitalRead(HALL) == LOW, now, DIGITAL_FILTER_MS);
+  // قراءة حساس Hall وتطبيق الفلترة لمنع اعتماد التغيرات السريعة أو غير المستقرة.
+
+  entryInput.sample(digitalRead(IR_ENTER) == LOW, now, DIGITAL_FILTER_MS);
+  // قراءة حساس IR الخاص بالدخول وتطبيق فلترة الإشارة.
+
+  exitInput.sample(digitalRead(IR_EXIT) == LOW, now, DIGITAL_FILTER_MS);
+  // قراءة حساس IR الخاص بالخروج وتطبيق فلترة الإشارة.
+
+  buttonInput.sample(digitalRead(BUTTON) == LOW, now, BUTTON_FILTER_MS);
+  // قراءة الزر وتطبيق مدة فلترة أطول لمنع تأثير اهتزاز الزر عند الضغط.
+
+  if (!bootReady && now - bootAt >= BOOT_SETTLE_MS) bootReady = true;
+  // التأكد من انتهاء فترة الانتظار بعد التشغيل، ثم السماح للنظام بالعمل الطبيعي.
+
+  updateCrossing(now, approach);
+  // تحديث حالة عبور القطار والانتقال بين مراحل Idle وWaiting وConfirmed وCrossing.
+
+  updateButton();
+  // فحص الزر وتنفيذ أوامر التحكم اليدوي في البوابات.
+
+  applyCommand(now);
+  // فحص طابور الأوامر وتنفيذ أوامر التحكم التي وصلت من MQTT.
+
+  if (testingBuzzer && (!canOpen() || now - buzzerStartedAt >= 2000)) testingBuzzer = false;
+  // إيقاف اختبار الجرس إذا لم يعد التشغيل آمنًا أو إذا انتهت مدة الاختبار البالغة ثانيتين.
+
+  updateOutputs(now);
+  // تحديث السيرفو والجرس وفق حالة النظام الحالية.
+
+  showStatus(now);
+  // تحديث شاشة LCD وSerial Monitor لعرض حالة النظام والحساسات.
+
+  static uint32_t lastSnapshot = 0;
+  // متغير يحتفظ بوقت آخر مرة تم فيها تجهيز بيانات حالة النظام.
+
+  if (telemetryQueue && now - lastSnapshot >= 50) {
+    // التأكد من وجود طابور البيانات وأن 50ms مرت منذ آخر تحديث.
+
+    lastSnapshot = now; // تحديث وقت آخر Snapshot.
+
+    CrossingSnapshot state{}; // إنشاء متغير لتجميع حالة النظام الحالية.
+
+    state.phase = phase; // تخزين مرحلة عبور القطار الحالية.
+
+    state.gate1Open = gateOpen(0); // تخزين حالة البوابة الأولى.
+    state.gate2Open = gateOpen(1); // تخزين حالة البوابة الثانية.
+
+    state.hall = hallInput.stable; // تخزين القراءة المستقرة لحساس Hall.
+    state.entry = entryInput.stable; // تخزين القراءة المستقرة لحساس الدخول.
+    state.exitActive = exitInput.stable; // تخزين القراءة المستقرة لحساس الخروج.
+
+    state.entryWithoutHall = entryWithoutHall; // تخزين ما إذا كان الدخول قد حدث دون تأكيد Hall.
+    state.waitingForExit = waitingForExit; // تخزين ما إذا كان النظام ينتظر خروج القطار.
+
+    state.buzzer = alarmRequested(); // تخزين ما إذا كان الجرس مطلوبًا تشغيله.
+
+    state.manualCloseA = manualClose[0]; // تخزين حالة الإغلاق اليدوي للبوابة الأولى.
+    state.manualCloseB = manualClose[1]; // تخزين حالة الإغلاق اليدوي للبوابة الثانية.
+
+    state.stamp = now; // تخزين وقت أخذ بيانات الحالة.
+    state.commandStamp = commandStamp; // تخزين وقت آخر أمر تم استلامه.
+    state.commandResult = commandResult; // تخزين نتيجة آخر أمر.
+
+    state.entryTimeout = entryTimeout; // تخزين حالة انتهاء مهلة الدخول.
+    state.exitTimeout = exitTimeout; // تخزين حالة انتهاء مهلة الخروج.
+
+    for (int i = 0; i < 3; ++i) {
+      // المرور على حساسات Ultrasonic الثلاثة لتجهيز بياناتها.
+
+      state.near[i] = sonarNear[i];
+      // تخزين حالة اكتشاف جسم قريب من كل حساس.
+
+      state.distanceMm[i] = sonar[i].cm < 0 ? -1 : int(sonar[i].cm * 10 + 0.5f);
+      // تحويل المسافة من سنتيمتر إلى ملليمتر.
+      // إذا لم توجد قراءة صالحة يتم تخزين -1.
+
+      state.health[i] = static_cast<uint8_t>(sonar[i].health);
+      // تحويل حالة صحة حساس Ultrasonic إلى رقم لتسهيل إرسالها.
+
+      state.health[i+3] = static_cast<uint8_t>(digitalHealth[i]);
+      // تخزين حالة صحة الحساسات الرقمية بعد حساسات Ultrasonic.
+
+      state.echoReason[i] = static_cast<uint8_t>(sonar[i].reason);
+      // تخزين سبب آخر نتيجة تشخيصية لكل حساس Ultrasonic.
+    }
+
+    xQueueOverwrite(telemetryQueue, &state);
+    // تحديث الطابور بآخر حالة للنظام، واستبدال البيانات القديمة إذا كان ممتلئًا.
+  }
+}
